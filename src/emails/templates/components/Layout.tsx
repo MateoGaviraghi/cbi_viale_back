@@ -70,7 +70,7 @@ export function Layout({ children, preview }: LayoutProps) {
               </Link>
             </Text>
             <Text style={{ ...footerLine, marginTop: '12px' }}>
-              Lun–Vie 07:00–12:00 y 14:00–18:00 · Sáb 08:00–12:00
+              Lun–Vie 07:00–12:00 y 16:00–19:00 · Sáb 08:00–12:00
             </Text>
             <Text style={{ ...footerLine, fontSize: '11px', color: colors.textFooter, marginTop: '16px', fontStyle: 'italic' }}>
               Recibís este correo porque iniciaste un trámite con nuestro centro. Si no reconocés
