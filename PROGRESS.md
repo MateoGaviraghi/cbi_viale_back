@@ -28,6 +28,81 @@ Documento vivo del avance del backend. Actualizado tras cada unidad de trabajo s
 
 ---
 
+## 2026-12-03 · Sesión 9 — Horarios nuevos en el pie de los mails + turnero abierto en prod
+
+### Contexto
+
+Pedido de Mateo (chat del front, `/retomar`): «Debemos borrar dentro del sitio web público a Gonzalo y en donde pertenezca, porque yo no pertenece más al sistema. Entonces debemos borrarlo del sitio público y cambiar los horarios, que son de 7 de la mañana a 12 de la mañana y de 16 de la tarde a 19 de la tarde.» Sábados: siguen 08–12. Después: «hace eso que falta vos porfavor» → «Sí, abrilo» (abrir el turnero) → «No hace falta» (turno de prueba). En el back solo tocaba el pie de los mails y las reglas del turnero. Gonzalo no existe en el back ni en la DB.
+
+### Cambios
+
+| Dónde | Cambio |
+|---|---|
+| `src/emails/templates/components/Layout.tsx` | Línea de horario del footer: `Lun–Vie 07:00–12:00 y 16:00–19:00 · Sáb 08:00–12:00` (antes 14:00–18:00). Commit **`9cde2c0`**, push a `main` (= deploy Railway). |
+| Neon prod (`broad-snow-83152399`, db `neondb`) · tabla `AvailabilityRule` | Estaba **vacía** (0 reglas → el turnero no ofrecía ningún día; 0 turnos históricos, 0 BlockedDate). Se insertaron por SQL **11 reglas globales** (`serviceId NULL`, `active true`, ids `avr_<uuid>`): MONDAY–FRIDAY 07:00–12:00 y 16:00–19:00, SATURDAY 08:00–12:00. Sin domingo. |
+| Neon prod · tabla `AuditLog` | 11 filas `AVAILABILITY_RULE_CREATE` (una por regla), `userId` = el único ADMIN (`cmq5i2pt000009i6927ni5985`), `metadata.origen` = «carga directa por SQL (Claude) a pedido de Mateo, 2026-12-03». |
+
+### Verificación
+
+- `npx tsc --noEmit` del back: sin errores.
+- Turnero prod (Chrome, `https://cbiviale.com.ar/turnos/clinica-humana/fecha`): diciembre 2026 muestra días lun–sáb, domingos deshabilitados. Lunes 7/12: slots 07:00…11:30 y 16:00…18:30 (c/30 min). Sábado 5/12: 08:00…11:30.
+- **Sin verificar:** que Railway haya deployado `9cde2c0` (el back no está en la cuenta Railway conectada al MCP) y el mail real con el pie nuevo (Mateo decidió no hacer turno de prueba).
+
+### Estado al cerrar
+
+- ✅ Turnero abierto al público con los horarios nuevos.
+- ⏳ Mirar el pie del primer mail real que salga.
+- ⚠️ Este archivo ya tenía cambios sin commitear de antes de esta sesión (entrada Sesión 8); no se commiteó nada del registro.
+
+---
+
+## 2026-06-08 · Sesión 8 — Fix de login en prod: cold start de Neon
+
+### Contexto
+
+El login del panel admin fallaba en prod con el error crudo de Prisma `"Please make sure your database server is running at ...-pooler...:5432"`. Pedido: resolverlo limpio/profesional/seguro, sin parche.
+
+### Diagnóstico
+
+Causa raíz: **cold start de Neon** (free tier suspende el compute ~5 min de idle). No era la DB ni las credenciales — desde local el pooler y el directo respondían perfecto.
+
+- Backend que fallaba = el de **Railway** (no había back local en :3001; front Vercel le pega).
+- Logs Railway: **2 P1001 en 4 días** (5-jun 17:38, 8-jun 13:27), cada uno un único `POST /api/v1/auth/login → 400`. Firma de cold start: el pooler acepta el TCP pero el compute tarda ~1-5s en despertar y el `connect_timeout` default de Prisma (5s) cortaba antes.
+- **Bug secundario:** ese P1001 (`PrismaClientKnownRequestError`) caía al fallback genérico del `AllExceptionsFilter` → **400** devolviendo `exception.message` textual → **fuga del host de Neon** al cliente.
+
+> Cierra el backlog de Fase 2 anotado en sesión 5b ("enmascarar cold-starts con 503"). Se hizo eso **+ la prevención real** (que el cold start no falle).
+
+### Fix (2 archivos)
+
+| Archivo | Cambio |
+|---|---|
+| `src/prisma/prisma.service.ts` | `connect_timeout=15` aplicado **en código vía `datasourceUrl`** (no en la URL del env → sin drift, sin tocar el secreto; preserva `sslmode`/`channel_binding` por concatenación, no reparse). + **retry de boot** con backoff exponencial acotado (5 intentos, cap 8s) para no crash-loopear si la DB arranca fría. Inyecta `ConfigService`. |
+| `src/common/filters/all-exceptions.filter.ts` | `PrismaClientInitializationError` + codes de conectividad (`P1001/P1002/P1008/P1017`) → **503 genérico + `Retry-After: 3`**, sin filtrar host. `KnownRequestError` genérico ya no devuelve `exception.message` (solo el code). `RustPanic`/`Unknown` → 500 genérico. Fallback 500 sin mensaje crudo en prod (sí en dev). |
+
+### Verificación
+
+- `type-check` ✓ · `eslint` ✓ · `nest build` ✓.
+- Conexión real contra Neon por el path exacto de runtime (`datasourceUrl` + connect_timeout): `SELECT 1` + `user.count=1`, params preservados, ~1.2s.
+- **Prod post-deploy** (`cbivialeback-production.up.railway.app`): boot limpio sin P1001 ("Nest application successfully started"). `/health/liveness` 200. `/health/readiness` primer hit 503 (compute frío) → siguientes 200 `neon_db: up` → cold-start self-heal probado en vivo.
+
+### Hallazgo (landmine — NO bloquea login)
+
+`/health/readiness` tiene su **propio ping de DB con timeout hardcodeado de 1000ms** (Terminus), camino distinto al login. Va a parpadear a 503 en cada cold start porque 1000ms < wake-up de Neon. El login NO sufre esto (usa el client con `connect_timeout=15`). Pendiente decidir: subir/quitar ese timeout o darle retry (solo importa si Railway lo usa como healthcheck de deploy).
+
+### Git + deploy
+
+- Local estaba 2 commits atrás de origin/main (`4cbafda` "status", `a1e0748` "statuss" — ya en prod, tocaban `admin.controller.ts`+`tsconfig.json`, sin overlap). `stash` → `pull --ff-only` → `stash pop` → re-`type-check`/`build` → commit **`e98e542`** (solo los 2 archivos) → `push origin main`.
+- Railway auto-deployó (push a `main` = deploy a prod). Build OK, boot limpio, status **SUCCESS**.
+
+### Estado al cerrar
+
+- ✅ Login arreglado en prod (cold start ya no falla; si no conecta en 15s → 503 limpio sin fuga).
+- ✅ Filter endurecido (503/500 genéricos, cero fuga de infra).
+- ⏳ Verificación end-to-end final del login real (browser) en mano del user.
+- ⏳ Decisión sobre el timeout de 1000ms del `/health/readiness`.
+
+---
+
 ## 2026-04-28 · Sesión 6 — UsersModule (B-3) · Fase 1 cerrada
 
 ### Contexto
